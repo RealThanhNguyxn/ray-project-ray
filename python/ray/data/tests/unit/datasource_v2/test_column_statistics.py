@@ -114,11 +114,10 @@ def _honest_statistics(draw, name, units):
         values = unit[name].to_pylist()
         non_null = [v for v in values if v is not None]
         ordered = [v for v in non_null if not (isinstance(v, float) and math.isnan(v))]
-        known_bounds = ordered and draw(_KNOWN)
-        # Loose bounds are still bounds.
-        slack = draw(st.sampled_from([0, 0, 1]))
-        lows.append(min(ordered) - slack if known_bounds else None)
-        highs.append(max(ordered) + slack if known_bounds else None)
+        # Loose bounds are still bounds, and either may be unknown.
+        slack = st.sampled_from([0, 0, 1])
+        lows.append(min(ordered) - draw(slack) if ordered and draw(_KNOWN) else None)
+        highs.append(max(ordered) + draw(slack) if ordered and draw(_KNOWN) else None)
         null_counts.append(len(values) - len(non_null) if draw(_KNOWN) else None)
         nan_counts.append(len(non_null) - len(ordered) if draw(_KNOWN) else None)
     return ColumnStatistics(

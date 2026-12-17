@@ -2,13 +2,14 @@
 
 import datetime
 import math
-import random
 import sys
 from decimal import Decimal
-from typing import List, Optional
+from typing import Any, Dict, List, Sequence
 
 import pyarrow as pa
+import pyarrow.dataset as pds
 import pytest
+from hypothesis import given, strategies as st
 
 from ray.data._internal.datasource_v2.formats.delta.delta_file_pruning import (
     statistics_keep_mask,
@@ -16,9 +17,10 @@ from ray.data._internal.datasource_v2.formats.delta.delta_file_pruning import (
 from ray.data.expressions import Expr, col, lit
 
 
-def _actions(**stats) -> pa.Table:
-    """Add actions for three files, with the given ``min.``/``max.`` columns."""
-    columns = {"path": ["f0", "f1", "f2"]}
+def _actions(num_records: Sequence = (10, 10, 10), **stats) -> pa.Table:
+    """Add actions for three files, with the given ``min.``/``max.``/
+    ``null_count.`` columns."""
+    columns = {"path": ["f0", "f1", "f2"], "num_records": pa.array(num_records)}
     for name, values in stats.items():
         columns[name.replace("__", ".")] = values
     return pa.table(columns)
@@ -49,9 +51,9 @@ def _kept(actions: pa.Table, predicate: Expr) -> List[str]:
         (col("x").is_in([5, 25]), ["f0", "f2"]),
         ((col("x") > 5) & (col("x") < 12), ["f0", "f1"]),
         ((col("x") < 5) | (col("x") > 25), ["f0", "f2"]),
+        (~(col("x") > 19), ["f0", "f1"]),
         # Nothing a range can rule out.
         (col("x") != 15, ["f0", "f1", "f2"]),
-        (~(col("x") > 19), ["f0", "f1", "f2"]),
         (col("x").is_null(), ["f0", "f1", "f2"]),
         (col("x").not_in([15]), ["f0", "f1", "f2"]),
         (col("x") > col("y"), ["f0", "f1", "f2"]),
@@ -76,6 +78,26 @@ def test_null_statistics_keep_the_file():
 
     assert _kept(actions, col("x") > 25) == ["f1", "f2"]
     assert _kept(actions, col("x") < 5) == ["f0", "f1"]
+
+
+def test_null_counts():
+    """``is_null`` skips files without nulls, and a file of only nulls (f1)
+    matches no comparison."""
+    actions = _actions(
+        min__x=[0, None, 20], max__x=[9, None, 29], null_count__x=[0, 10, 3]
+    )
+
+    assert _kept(actions, col("x").is_null()) == ["f1", "f2"]
+    assert _kept(actions, col("x").is_not_null()) == ["f0", "f2"]
+    assert _kept(actions, col("x") > 5) == ["f0", "f2"]
+
+
+def test_file_without_a_row_count_is_kept():
+    actions = _actions(
+        num_records=[10, None, 10], min__x=[0, 10, 20], max__x=[9, 19, 29]
+    )
+
+    assert _kept(actions, col("x") > 25) == ["f1", "f2"]
 
 
 def test_empty_add_actions():
@@ -168,76 +190,111 @@ def test_nan_bounds_keep_the_file():
     assert _kept(actions, col("f") < 5.0) == ["f0", "f1"]
 
 
-def _matches(value: Optional[int], op: str, literal: int) -> bool:
-    if value is None:
-        return False
+_BASE = datetime.datetime(2024, 1, 1, 12)
+_POOLS: Dict[str, st.SearchStrategy[Any]] = {
+    "x": st.integers(-3, 3),
+    "s": st.sampled_from(["", "a", "ab", "b", "ba", "c"]),
+    # 250 µs apart, so some rows share a logged millisecond and some don't.
+    "ts": st.integers(-4, 4).map(
+        lambda k: _BASE + datetime.timedelta(microseconds=250 * k)
+    ),
+}
+_TYPES = {"x": pa.int64(), "s": pa.string(), "ts": pa.timestamp("us")}
+
+
+@st.composite
+def _leaves(draw):
+    column = draw(st.sampled_from(sorted(_POOLS)))
+    pool = _POOLS[column]
+    kind = draw(st.sampled_from(["<", "<=", ">", ">=", "==", "!=", "in", "null"]))
+    if kind == "null":
+        return col(column).is_null()
+    if kind == "in":
+        return col(column).is_in(draw(st.lists(pool, min_size=1, max_size=3)))
+    literal = draw(pool)
     return {
-        ">": value > literal,
-        ">=": value >= literal,
-        "<": value < literal,
-        "<=": value <= literal,
-        "==": value == literal,
-        "!=": value != literal,
-    }[op]
+        "<": col(column) < literal,
+        "<=": col(column) <= literal,
+        ">": col(column) > literal,
+        ">=": col(column) >= literal,
+        "==": col(column) == literal,
+        "!=": col(column) != literal,
+    }[kind]
 
 
-def _predicate(op: str, literal: int) -> Expr:
-    return {
-        ">": col("x") > literal,
-        ">=": col("x") >= literal,
-        "<": col("x") < literal,
-        "<=": col("x") <= literal,
-        "==": col("x") == literal,
-        "!=": col("x") != literal,
-    }[op]
+_PREDICATES = st.recursive(
+    _leaves(),
+    lambda children: st.one_of(
+        st.tuples(children, children).map(lambda pair: pair[0] & pair[1]),
+        st.tuples(children, children).map(lambda pair: pair[0] | pair[1]),
+        children.map(lambda child: ~child),
+    ),
+    max_leaves=3,
+)
 
 
-@pytest.mark.parametrize("seed", range(20))
-def test_never_drops_a_file_with_a_matching_row(seed):
-    """Random files and predicates: every file holding a matching row is kept."""
-    rng = random.Random(seed)
-    files = [
-        [rng.choice([None, *range(-20, 20)]) for _ in range(rng.randint(1, 6))]
-        for _ in range(12)
+def _logged(draw, name, values):
+    """The statistics a writer logs for ``values``: strings truncated, and
+    timestamps cut to milliseconds."""
+    present = [v for v in values if v is not None]
+    if not present:
+        return None, None
+    low, high = min(present), max(present)
+    if name == "s":
+        return low[: draw(st.integers(0, 2))], high[: draw(st.integers(0, 2))]
+    if name == "ts":
+
+        def cut(t):
+            return t - datetime.timedelta(microseconds=t.microsecond % 1000)
+
+        return cut(low), cut(high)
+    return low, high
+
+
+@given(
+    files=st.lists(
+        st.fixed_dictionaries(
+            {
+                name: st.lists(st.none() | pool, min_size=1, max_size=4)
+                for name, pool in _POOLS.items()
+            }
+        ),
+        min_size=1,
+        max_size=4,
+    ),
+    predicate=_PREDICATES,
+    data=st.data(),
+)
+def test_never_drops_a_file_with_a_matching_row(files, predicate, data):
+    """Every file holding a row the filter keeps is kept, from the statistics
+    writers log."""
+    tables = [
+        pa.table(
+            {
+                name: pa.array(values[: min(map(len, file.values()))], _TYPES[name])
+                for name, values in file.items()
+            }
+        )
+        for file in files
     ]
+    columns = {"path": [f"f{i}" for i in range(len(tables))]}
+    columns["num_records"] = [table.num_rows for table in tables]
+    for name in _POOLS:
+        logged = [_logged(data.draw, name, table[name].to_pylist()) for table in tables]
+        columns[f"min.{name}"] = pa.array([low for low, _ in logged], _TYPES[name])
+        columns[f"max.{name}"] = pa.array([high for _, high in logged], _TYPES[name])
+        if data.draw(st.booleans()):
+            columns[f"null_count.{name}"] = [table[name].null_count for table in tables]
 
-    def stat(values, fn):
-        present = [v for v in values if v is not None]
-        # Drop some statistics, as files written without them have none.
-        return fn(present) if present and rng.random() > 0.2 else None
+    kept = _kept(pa.table(columns), predicate)
 
-    actions = pa.table(
-        {
-            "path": [f"f{i}" for i in range(len(files))],
-            "min.x": pa.array([stat(f, min) for f in files], pa.int64()),
-            "max.x": pa.array([stat(f, max) for f in files], pa.int64()),
-        }
-    )
-    for _ in range(30):
-        op_a, op_b = rng.choice(">,>=,<,<=,==,!=".split(",")), rng.choice("><")
-        a, b = rng.randint(-25, 25), rng.randint(-25, 25)
-        combine = rng.choice(["and", "or", "single"])
-        predicate = _predicate(op_a, a)
-        if combine == "and":
-            predicate = predicate & _predicate(op_b, b)
-        elif combine == "or":
-            predicate = predicate | _predicate(op_b, b)
-
-        kept = set(_kept(actions, predicate))
-
-        for i, values in enumerate(files):
-            matching = any(
-                _matches(v, op_a, a)
-                if combine == "single"
-                else (
-                    _matches(v, op_a, a) and _matches(v, op_b, b)
-                    if combine == "and"
-                    else _matches(v, op_a, a) or _matches(v, op_b, b)
-                )
-                for v in values
-            )
-            if matching:
-                assert f"f{i}" in kept, (predicate, values)
+    for i, table in enumerate(tables):
+        schema = table.schema
+        matching = pds.dataset(table).to_table(
+            filter=predicate.to_pyarrow(schema=schema)
+        )
+        if matching.num_rows:
+            assert f"f{i}" in kept
 
 
 if __name__ == "__main__":

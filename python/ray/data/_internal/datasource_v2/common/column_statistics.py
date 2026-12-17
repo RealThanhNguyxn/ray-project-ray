@@ -40,7 +40,10 @@ Design decisions:
 - An ``is_in`` over more than 1,000 values is undecided, to bound the cost, and
   so is one whose values change when cast to the column's type.
 - A bound is ``None`` when unknown. Each format leaves out the bounds that aren't
-  true bounds for their type.
+  true bounds for their type. One bound can still decide a comparison:
+  ``x < 5`` is ``False`` in a unit whose min is 7, whatever its max.
+- An unknown null count leaves both parts possible: the results the bounds give
+  over non-null rows, and a null row's result.
 - Anything else (arithmetic, two columns, nested fields, missing statistics)
   is undecided.
 - Arrow's Parquet writer stores the largest finite float as the min of a column
@@ -126,6 +129,9 @@ class _Leaf(NamedTuple):
     # The literal, or the list of values for ``is_in``/``not_in``.
     value: Any
     expr: Expr
+    # For ``<``, ``<=``, ``>`` and ``>=``: whether the result goes from ``False``
+    # to ``True`` as the column grows, as in ``x > 5`` and ``5 < x``.
+    increasing: bool = False
 
 
 def _as_leaf(expr: Expr) -> Optional[_Leaf]:
@@ -139,7 +145,8 @@ def _as_leaf(expr: Expr) -> Optional[_Leaf]:
     if not isinstance(expr, BinaryExpr):
         return None
     column, literal = expr.left, expr.right
-    if expr.op in _COMPARISON_OPERATIONS and isinstance(column, LiteralExpr):
+    flipped = expr.op in _COMPARISON_OPERATIONS and isinstance(column, LiteralExpr)
+    if flipped:
         column, literal = literal, column
     if not (isinstance(column, ColumnExpr) and isinstance(literal, LiteralExpr)):
         return None
@@ -149,7 +156,8 @@ def _as_leaf(expr: Expr) -> Optional[_Leaf]:
         value = literal.value
     else:
         return None
-    return _Leaf(column.name, expr.op, value, expr)
+    increasing = (expr.op in (Operation.GT, Operation.GE)) != flipped
+    return _Leaf(column.name, expr.op, value, expr, increasing)
 
 
 def _leaves(expr: Expr) -> List[_Leaf]:
@@ -206,12 +214,21 @@ class _Column:
         return [column.to_pylist() for column in result.columns]
 
 
-def _endpoints(at_bounds: List[Optional[bool]], position: int) -> _Results:
-    """A monotone comparison's results over a unit's non-null values."""
+def _endpoints(
+    at_bounds: List[Optional[bool]], position: int, increasing: bool
+) -> _Results:
+    """A monotone comparison's results over a unit's non-null values, from its
+    results at the unit's min and max, either of which may be unknown."""
     at_min, at_max = at_bounds[2 * position], at_bounds[2 * position + 1]
-    if at_min is None or at_max is None:
-        return _TRUE_OR_FALSE
-    return frozenset({at_min, at_max})
+    if increasing:
+        all_true, all_false = at_min is True, at_max is False
+    else:
+        all_true, all_false = at_max is True, at_min is False
+    if all_true:
+        return frozenset({True})
+    if all_false:
+        return frozenset({False})
+    return _TRUE_OR_FALSE
 
 
 def _equals_any(
@@ -265,7 +282,8 @@ def _leaf_results(leaf: _Leaf, column: _Column) -> Optional[_LeafResults]:
         if leaf.op in _ORDERING_OPERATIONS:
             at_bounds = column.evaluate(leaf.expr)[0]
             non_null = [
-                _endpoints(at_bounds=at_bounds, position=i) for i in range(num_units)
+                _endpoints(at_bounds=at_bounds, position=i, increasing=leaf.increasing)
+                for i in range(num_units)
             ]
         else:
             column_expr = ColumnExpr(leaf.column)
@@ -304,12 +322,10 @@ def _leaf_results(leaf: _Leaf, column: _Column) -> Optional[_LeafResults]:
     return _LeafResults(
         column=leaf.column,
         non_null=[
-            _ANY if n is None else r if n > 0 else _EMPTY
+            r if n is None or n > 0 else _EMPTY
             for r, n in zip(non_null, column.non_nulls)
         ],
-        null=[
-            _ANY if n is None else on_null if n > 0 else _EMPTY for n in column.nulls
-        ],
+        null=[on_null if n is None or n > 0 else _EMPTY for n in column.nulls],
     )
 
 
