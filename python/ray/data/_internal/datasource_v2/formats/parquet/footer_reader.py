@@ -14,6 +14,7 @@ from typing import (
     Iterator,
     Mapping,
     NamedTuple,
+    Sequence,
     Tuple,
 )
 
@@ -24,6 +25,10 @@ from pyarrow.parquet import ColumnSchema, FileMetaData, ParquetSchema, RowGroupM
 
 import ray
 from ray._common.utils import env_float, env_integer
+from ray.data._internal.datasource_v2.common.column_statistics import (
+    ColumnStatistics,
+    count_matching_rows,
+)
 from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
@@ -62,13 +67,9 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_size_statistics im
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     READER_CPU_COUNT,
+    _bounds_convert_exactly,
     _row_group_uncompressed_size,
     read_format_kwargs,
-)
-from ray.data._internal.datasource_v2.formats.parquet.row_group_match_counts import (
-    RowCount,
-    RowGroupId,
-    count_matching_rows,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
@@ -91,6 +92,10 @@ if TYPE_CHECKING:
     from ray.data.expressions import Expr
 
 logger = logging.getLogger(__name__)
+
+# A row group's index in its file, and a number of rows.
+RowGroupId = int
+RowCount = int
 
 
 @dataclass(frozen=True)
@@ -352,6 +357,44 @@ def _filter_null_state(
         elif stats.null_count > 0:
             return _FilterNullState.HAS_NULLS
     return _FilterNullState.UNKNOWN if unknown else _FilterNullState.NULL_FREE
+
+
+def _row_group_column_statistics(
+    metadata: FileMetaData,
+    physical_schema: pa.Schema,
+    leaf_indices: Mapping[str, Sequence[int]],
+    row_group_ids: Sequence[RowGroupId],
+) -> dict[str, ColumnStatistics]:
+    """Each flat column's footer statistics in the given row groups.
+
+    A column of several leaves or with nested fields has none, and a type whose
+    footer bounds don't convert exactly (``_bounds_convert_exactly``) has no
+    bounds.
+    """
+    statistics = {}
+    for name, indices in leaf_indices.items():
+        try:
+            arrow_type = physical_schema.field(name).type
+            if len(indices) != 1 or pa.types.is_nested(arrow_type):
+                continue
+            exact = _bounds_convert_exactly(arrow_type)
+            lows, highs, null_counts = [], [], []
+            for rg_id in row_group_ids:
+                stats = metadata.row_group(rg_id).column(indices[0]).statistics
+                counted = stats is not None and stats.has_null_count
+                null_counts.append(stats.null_count if counted else None)
+                bounded = exact and stats is not None and stats.has_min_max
+                lows.append(stats.min if bounded else None)
+                highs.append(stats.max if bounded else None)
+            statistics[name] = ColumnStatistics(
+                arrow_type=arrow_type,
+                lows=lows,
+                highs=highs,
+                null_counts=null_counts,
+            )
+        except Exception:
+            pass
+    return statistics
 
 
 def _bind_partition_values(
@@ -1076,12 +1119,22 @@ class FooterReader:
                 == _FilterNullState.HAS_NULLS
             ]
             counts = (
-                count_matching_rows(
-                    predicate=physical_filter,
-                    metadata=metadata,
-                    physical_schema=fragment.physical_schema,
-                    leaf_indices=filter_leaves.by_name,
-                    row_group_ids=with_nulls,
+                dict(
+                    zip(
+                        with_nulls,
+                        count_matching_rows(
+                            predicate=physical_filter,
+                            columns=_row_group_column_statistics(
+                                metadata=metadata,
+                                physical_schema=fragment.physical_schema,
+                                leaf_indices=filter_leaves.by_name,
+                                row_group_ids=with_nulls,
+                            ),
+                            num_rows=[
+                                metadata.row_group(i).num_rows for i in with_nulls
+                            ],
+                        ),
+                    )
                 )
                 if with_nulls and physical_filter is not None
                 else {}

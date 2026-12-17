@@ -1,15 +1,17 @@
-"""Count a Parquet row group's matching rows from its footer statistics.
+"""Decide a filter, and answer ``min()``/``max()``, from per-unit column statistics.
 
-PyArrow prunes a row group with a null in a filter column only when the column
-is all null or its min equals its max (PyArrow 24). ``FooterReader`` asks this
-module about the row groups PyArrow kept that have such a null.
+A unit is a part of the data whose statistics a format records: a Parquet row
+group (its footer), or a whole data file (a Delta ``add`` action, an Iceberg
+manifest entry). Each format turns its statistics into ``ColumnStatistics`` and
+asks this module, so every format decides a filter the same way.
 
-Each leaf of the predicate (a comparison, ``is_in``/``not_in`` or a null check
-of one column against literals) gets the results it can take in a row group:
-over the row group's non-null values, which lie in [min, max], and over its
+``count_matching_rows`` gives each unit's number of matching rows where the
+statistics tell it. Each leaf of the predicate (a comparison, ``is_in``/``not_in``
+or a null check of one column against literals) gets the results it can take in
+a unit: over the unit's non-null values, which lie in [min, max], and over its
 nulls. ``&``, ``|`` and ``~`` combine those sets under three-valued logic,
-treating leaves as independent, which can only add results, so a decision
-drawn from them is safe:
+treating leaves as independent, which can only add results, so a decision drawn
+from them is safe:
 
 - ``True`` impossible: no row matches.
 - only ``True`` possible: every row matches.
@@ -17,35 +19,42 @@ drawn from them is safe:
   ``x >= 450`` with min 500 and 3 nulls keeps ``num_rows - 3``;
   ``x.is_null()`` keeps ``null_count``.
 
+``stand_in_values`` turns a column's statistics in one unit into three values
+with the same min, max and nulls, which ``min()`` and ``max()`` can read instead
+of the unit's rows.
+
 Design decisions:
 
 - PyArrow computes a leaf's results by evaluating its ``to_pyarrow()`` on a small
-  table of every row group's min and max plus a null, once per file, so casts
-  and null handling match the read's scan. Null handling differs by leaf
-  (``is_in([1, None])`` and ``not_in([1])`` keep nulls), so none is hard-coded.
+  table of every unit's min and max plus a null, so casts and null handling match
+  the read's scan. Null handling differs by leaf (``is_in([1, None])`` and
+  ``not_in([1])`` keep nulls), so none is hard-coded.
 - ``<``, ``<=``, ``>`` and ``>=`` are monotone, so over [min, max] they take
   exactly their values at min and max. ``==`` is decided as ``>=`` and ``<=``,
   ``!=`` as its negation, ``is_in`` as ``==`` per value, all in one scan.
 - A float column may hold NaN, which min/max skip and which fails every
-  comparison, so its comparisons and ``is_in`` can also be ``False``, and a NaN
-  literal leaves the leaf undecided.
+  comparison, so its comparisons and ``is_in`` can also be ``False`` in a unit
+  whose NaN count isn't known to be 0. A NaN literal leaves the leaf undecided.
+  ``is_in`` of a zero can also be ``False``, since it matches -0.0 and 0.0
+  apart and bounds don't tell which zero a unit holds.
 - An ``is_in`` over more than 1,000 values is undecided, to bound the cost, and
   so is one whose values change when cast to the column's type.
-- Bounds are used only for types whose footer min/max convert to Python
-  exactly (``_bounds_convert_exactly``); other types' comparisons are undecided.
+- A bound is ``None`` when unknown. Each format leaves out the bounds that aren't
+  true bounds for their type.
 - Anything else (arithmetic, two columns, nested fields, missing statistics)
   is undecided.
+- Arrow's Parquet writer stores the largest finite float as the min of a column
+  holding only +inf, and its negative as the max of only -inf, so
+  ``stand_in_values`` declines a float bound equal to either.
 """
 
+import math
 from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as pds
-from pyarrow.parquet import FileMetaData
 
-from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
-    _bounds_convert_exactly,
-)
 from ray.data.expressions import (
     _COMPARISON_OPERATIONS,
     _ORDERING_OPERATIONS,
@@ -57,19 +66,29 @@ from ray.data.expressions import (
     UnaryExpr,
 )
 
-# A row group's index in its file, and a number of rows.
-RowGroupId = int
-RowCount = int
-
-# The results an expression can take in a row group; ``None`` is a null result.
+# The results an expression can take in a unit; ``None`` is a null result.
 _Results = FrozenSet[Optional[bool]]
 _ANY: _Results = frozenset({True, False, None})
 _TRUE_OR_FALSE: _Results = frozenset({True, False})
 _EMPTY: _Results = frozenset()
 
-# ``is_in`` costs two comparisons per value; 1,000 values take ~45 ms per file
-# of 50 row groups, so longer lists are left undecided.
+# ``is_in`` costs two comparisons per value; 1,000 values take ~45 ms over 50
+# units, so longer lists are left undecided.
 _MAX_LISTED_VALUES = 1_000
+
+
+class ColumnStatistics(NamedTuple):
+    """One column's statistics in each unit, in the units' order.
+
+    A ``None`` bound or count is unknown.
+    """
+
+    arrow_type: pa.DataType
+    lows: Sequence[Any]
+    highs: Sequence[Any]
+    null_counts: Sequence[Optional[int]]
+    # Read only for a float column; ``None`` leaves every unit able to hold NaN.
+    nan_counts: Optional[Sequence[Optional[int]]] = None
 
 
 def _and(left: _Results, right: _Results) -> _Results:
@@ -143,47 +162,41 @@ def _leaves(expr: Expr) -> List[_Leaf]:
 
 
 class _Column:
-    """One filter column's statistics in the row groups asked about.
+    """One filter column's statistics in the units asked about.
 
-    ``table`` holds every row group's min and max, then a null, at the column's
-    type, for PyArrow to evaluate leaves on.
+    ``table`` holds every unit's min and max, then a null, at the column's type,
+    for PyArrow to evaluate leaves on.
     """
 
     def __init__(
-        self,
-        name: str,
-        leaf_index: int,
-        arrow_type: pa.DataType,
-        metadata: FileMetaData,
-        row_group_ids: Sequence[int],
+        self, name: str, statistics: ColumnStatistics, num_rows: Sequence[int]
     ):
+        arrow_type = statistics.arrow_type
         self.value_type = (
             arrow_type.value_type if pa.types.is_dictionary(arrow_type) else arrow_type
         )
-        self.may_hold_nan = pa.types.is_floating(self.value_type)
-        self.nulls: List[Optional[int]] = []
-        self.non_nulls: List[Optional[int]] = []
+        floating = pa.types.is_floating(self.value_type)
+        nan_counts = statistics.nan_counts
+        # Per unit: whether its non-null values may include NaN.
+        self.may_hold_nan: List[bool] = [
+            floating and (nan_counts is None or nan_counts[i] != 0)
+            for i in range(len(num_rows))
+        ]
+        self.nulls: List[Optional[int]] = list(statistics.null_counts)
+        self.non_nulls: List[Optional[int]] = [
+            None if nulls is None else rows - nulls
+            for nulls, rows in zip(self.nulls, num_rows)
+        ]
         bounds: List[Any] = []
-        exact = _bounds_convert_exactly(arrow_type)
-        for rg_id in row_group_ids:
-            row_group = metadata.row_group(rg_id)
-            stats = row_group.column(leaf_index).statistics
-            known = stats is not None and stats.has_null_count
-            self.nulls.append(stats.null_count if known else None)
-            self.non_nulls.append(
-                row_group.num_rows - stats.null_count if known else None
-            )
-            low = high = None
-            if exact and stats is not None and stats.has_min_max:
-                low, high = stats.min, stats.max
-                # Old writers could store NaN as a float bound, which bounds nothing.
-                if self.may_hold_nan and (_is_nan(low) or _is_nan(high)):
-                    low = high = None
+        for low, high in zip(statistics.lows, statistics.highs):
+            # Old writers could store NaN as a float bound, which bounds nothing.
+            if floating and (_is_nan(low) or _is_nan(high)):
+                low = high = None
             bounds += [low, high]
         self.table = pa.table({name: pa.array(bounds + [None], type=arrow_type)})
 
     def evaluate(self, *exprs: Expr) -> List[List[Optional[bool]]]:
-        """Each of ``exprs`` at each row group's min and max, then at a null."""
+        """Each of ``exprs`` at each unit's min and max, then at a null."""
         schema = self.table.schema
         result = pds.dataset(self.table).to_table(
             columns={str(i): e.to_pyarrow(schema=schema) for i, e in enumerate(exprs)},
@@ -194,7 +207,7 @@ class _Column:
 
 
 def _endpoints(at_bounds: List[Optional[bool]], position: int) -> _Results:
-    """A monotone comparison's results over a row group's non-null values."""
+    """A monotone comparison's results over a unit's non-null values."""
     at_min, at_max = at_bounds[2 * position], at_bounds[2 * position + 1]
     if at_min is None or at_max is None:
         return _TRUE_OR_FALSE
@@ -206,7 +219,7 @@ def _equals_any(
     at_most: List[List[Optional[bool]]],
     position: int,
 ) -> _Results:
-    """Whether a row group's non-null values equal one of the listed values,
+    """Whether a unit's non-null values equal one of the listed values,
     from ``x >= v`` and ``x <= v`` per value at its min and max."""
     i_min, i_max = 2 * position, 2 * position + 1
     pairs = list(zip(at_least, at_most))
@@ -219,19 +232,19 @@ def _equals_any(
 
 class _LeafResults(NamedTuple):
     column: str
-    # Per row group: results over its non-null values, then over its nulls.
+    # Per unit: results over its non-null values, then over its nulls.
     # Empty when it has none of them.
     non_null: List[_Results]
     null: List[_Results]
 
 
 def _leaf_results(leaf: _Leaf, column: _Column) -> Optional[_LeafResults]:
-    num_row_groups = len(column.nulls)
+    num_units = len(column.nulls)
     non_null: List[_Results]
     on_null: _Results
     if leaf.op in (Operation.IS_NULL, Operation.IS_NOT_NULL):
         on_null = frozenset({leaf.op == Operation.IS_NULL})
-        non_null = [frozenset({leaf.op == Operation.IS_NOT_NULL})] * num_row_groups
+        non_null = [frozenset({leaf.op == Operation.IS_NOT_NULL})] * num_units
     else:
         if leaf.op in (Operation.IN, Operation.NOT_IN):
             if len(leaf.value) > _MAX_LISTED_VALUES:
@@ -247,13 +260,12 @@ def _leaf_results(leaf: _Leaf, column: _Column) -> Optional[_LeafResults]:
             return None
         else:
             values = [leaf.value]
-        if column.may_hold_nan and any(_is_nan(v) for v in values):
+        if any(column.may_hold_nan) and any(_is_nan(v) for v in values):
             return None
         if leaf.op in _ORDERING_OPERATIONS:
             at_bounds = column.evaluate(leaf.expr)[0]
             non_null = [
-                _endpoints(at_bounds=at_bounds, position=i)
-                for i in range(num_row_groups)
+                _endpoints(at_bounds=at_bounds, position=i) for i in range(num_units)
             ]
         else:
             column_expr = ColumnExpr(leaf.column)
@@ -274,11 +286,19 @@ def _leaf_results(leaf: _Leaf, column: _Column) -> Optional[_LeafResults]:
                     at_most=range_checks[1::2],
                     position=i,
                 )
-                for i in range(num_row_groups)
+                for i in range(num_units)
             ]
         on_null = frozenset({at_bounds[-1]})
-        if column.may_hold_nan:
-            non_null = [r | {False} for r in non_null]
+        # ``is_in`` tells -0.0 from 0.0, which bounds don't.
+        listed_zero = (
+            leaf.op in (Operation.IN, Operation.NOT_IN)
+            and pa.types.is_floating(column.value_type)
+            and any(v == 0 for v in values)
+        )
+        non_null = [
+            r | {False} if nan or listed_zero else r
+            for r, nan in zip(non_null, column.may_hold_nan)
+        ]
         if leaf.op in (Operation.NE, Operation.NOT_IN):
             non_null = [_not(r) for r in non_null]
     return _LeafResults(
@@ -300,7 +320,7 @@ def _results(
     column: Optional[str] = None,
     nulls: bool = False,
 ) -> _Results:
-    """``expr``'s results in a row group; with ``column``, over only that
+    """``expr``'s results in a unit; with ``column``, over only that
     column's null rows (``nulls``) or non-null rows."""
 
     def walk(e: Expr) -> _Results:
@@ -321,43 +341,34 @@ def _results(
 
 def count_matching_rows(
     predicate: Expr,
-    metadata: FileMetaData,
-    physical_schema: pa.Schema,
-    leaf_indices: Mapping[str, Sequence[int]],
-    row_group_ids: Sequence[RowGroupId],
-) -> Dict[RowGroupId, Optional[RowCount]]:
-    """How many rows of each row group ``predicate`` keeps, from footer statistics.
+    columns: Mapping[str, ColumnStatistics],
+    num_rows: Sequence[int],
+) -> List[Optional[int]]:
+    """How many rows of each unit ``predicate`` keeps, from column statistics.
 
     Args:
-        predicate: The filter's conditions on this file's columns.
-        metadata: The file's footer.
-        physical_schema: The file's Arrow schema.
-        leaf_indices: Each predicate column the file has, as its leaf indices.
-        row_group_ids: The row groups to count.
+        predicate: The filter.
+        columns: Statistics of the filter columns that have them. A column
+            without leaves its conditions undecided.
+        num_rows: Each unit's number of rows.
 
     Returns:
-        The count per row group id, or ``None`` where the statistics can't tell.
+        The count per unit, in order, or ``None`` where the statistics can't tell.
     """
     predicate_leaves = _leaves(predicate)
-    columns: Dict[str, _Column] = {}
+    built: Dict[str, _Column] = {}
     for name in dict.fromkeys(leaf.column for leaf in predicate_leaves):
-        # Only a flat column, one leaf with statistics, is decided.
+        if name not in columns:
+            continue
         try:
-            indices = leaf_indices[name]
-            arrow_type = physical_schema.field(name).type
-            if len(indices) == 1 and not pa.types.is_nested(arrow_type):
-                columns[name] = _Column(
-                    name=name,
-                    leaf_index=indices[0],
-                    arrow_type=arrow_type,
-                    metadata=metadata,
-                    row_group_ids=row_group_ids,
-                )
+            built[name] = _Column(
+                name=name, statistics=columns[name], num_rows=num_rows
+            )
         except Exception:
             pass
     leaves: Dict[int, _LeafResults] = {}
     for leaf in predicate_leaves:
-        column = columns.get(leaf.column)
+        column = built.get(leaf.column)
         if column is None:
             continue
         try:
@@ -367,23 +378,24 @@ def count_matching_rows(
         if results is not None:
             leaves[id(leaf.expr)] = results
     if not leaves:
-        return dict.fromkeys(row_group_ids)
+        return [None] * len(num_rows)
 
-    counts: Dict[RowGroupId, Optional[RowCount]] = {}
-    for position, rg_id in enumerate(row_group_ids):
-        num_rows = metadata.row_group(rg_id).num_rows
+    counts: List[Optional[int]] = []
+    for position, rows in enumerate(num_rows):
         possible = _results(expr=predicate, leaves=leaves, position=position)
         if True not in possible:
-            counts[rg_id] = 0
+            counts.append(0)
         elif possible == {True}:
-            counts[rg_id] = num_rows
+            counts.append(rows)
         else:
-            counts[rg_id] = _count_by_null_column(
-                predicate=predicate,
-                leaves=leaves,
-                columns=columns,
-                position=position,
-                num_rows=num_rows,
+            counts.append(
+                _count_by_null_column(
+                    predicate=predicate,
+                    leaves=leaves,
+                    columns=built,
+                    position=position,
+                    num_rows=rows,
+                )
             )
     return counts
 
@@ -420,3 +432,39 @@ def _count_by_null_column(
         else:
             return total
     return None
+
+
+def stand_in_values(
+    low: Any,
+    high: Any,
+    null_count: Optional[int],
+    num_rows: int,
+    arrow_type: pa.DataType,
+) -> Optional[List[Any]]:
+    """Three values with a unit's min, max and nulls: its min, its max, and a
+    null if it has nulls, else its min again.
+
+    Args:
+        low: The column's min in the unit, ``None`` if unknown or every row is null.
+        high: Its max, likewise.
+        null_count: Its number of nulls, ``None`` if unknown.
+        num_rows: The unit's number of rows.
+        arrow_type: The column's type.
+
+    Returns:
+        The three values, or ``None`` if the statistics may not give them exactly.
+    """
+    if null_count is None:
+        return None
+    if low is None or high is None:
+        return [None, None, None] if null_count == num_rows else None
+    if isinstance(low, float):
+        if math.isnan(low) or math.isnan(high):
+            return None
+        width = np.float32 if pa.types.is_float32(arrow_type) else np.float64
+        largest = float(np.finfo(width).max)
+        if low == largest or high == -largest:
+            return None
+        # Writers store a zero min as -0.0 whichever zero the rows hold.
+        low += 0.0
+    return [low, high, None if null_count else low]

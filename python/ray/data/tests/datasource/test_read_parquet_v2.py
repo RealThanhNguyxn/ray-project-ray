@@ -1666,6 +1666,21 @@ def test_min_max_pushdown_declines(tmp_path, datasource_v2, aggregate):
         aggregate(ray.data.read_parquet(str(path))).take_all()
 
 
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_reads_row_groups_of_only_infinity(
+    tmp_path, datasource_v2, value
+):
+    """A footer stores the largest finite float as the min of only +inf, and
+    its negative as the max of only -inf, so those row groups are read."""
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"f": [value, value]}), str(path))
+
+    ds = ray.data.read_parquet(str(path))
+
+    assert ds.aggregate(Min("f"), Max("f")) == {"min(f)": value, "max(f)": value}
+
+
 def test_merge_schema_discovers_column_after_default_sample(tmp_path, restore_ctx):
     from ray.data.expressions import col
 

@@ -1,7 +1,6 @@
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -30,6 +29,9 @@ from ray._common.utils import env_integer
 from ray.data._internal.arrow_block import (
     _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
     ArrowBlockAccessor,
+)
+from ray.data._internal.datasource_v2.common.column_statistics import (
+    stand_in_values,
 )
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
@@ -250,25 +252,14 @@ _EXACT_STATISTICS_PHYSICAL_TYPES = frozenset(
 _StatValue = Optional[Union[bool, int, float]]
 
 
-@dataclass(frozen=True)
-class _MinMaxNulls:
-    """A column's min, max and whether it has nulls in one row group.
-
-    ``min`` and ``max`` are ``None`` when every row is null.
-    """
-
-    min: _StatValue
-    max: _StatValue
-    has_nulls: bool
-
-
-def _min_max_nulls_from_stats(
+def _stand_ins_from_stats(
     row_group: pq.RowGroupMetaData,
     leaves: Dict[str, int],
     raw: Dict[str, pa.DataType],
-) -> Optional[Dict[str, _MinMaxNulls]]:
-    """The min, max and nulls of each column in ``leaves`` from the row group's
-    statistics.
+    schema: pa.Schema,
+) -> Optional[Dict[str, List[_StatValue]]]:
+    """The stand-in values (``stand_in_values``) of each column in ``leaves``,
+    from the row group's statistics.
 
     Returns ``None`` if a column's statistics can't give them. Columns in
     ``raw`` take the statistics' physical values.
@@ -278,21 +269,22 @@ def _min_max_nulls_from_stats(
         stats = row_group.column(leaf).statistics
         if stats is None or not stats.has_null_count:
             return None
+        lo = hi = None
         if stats.has_min_max:
             if column in raw:
                 lo, hi = stats.min_raw, stats.max_raw
             else:
                 lo, hi = stats.min, stats.max
-            if isinstance(lo, float):
-                if math.isnan(lo) or math.isnan(hi):
-                    return None
-                # Writers store a zero min as -0.0 whichever zero the rows hold.
-                lo += 0.0
-        elif stats.null_count == row_group.num_rows:
-            lo = hi = None
-        else:
+        values = stand_in_values(
+            low=lo,
+            high=hi,
+            null_count=stats.null_count,
+            num_rows=row_group.num_rows,
+            arrow_type=schema.field(column).type,
+        )
+        if values is None:
             return None
-        result[column] = _MinMaxNulls(min=lo, max=hi, has_nulls=stats.null_count > 0)
+        result[column] = values
     return result
 
 
@@ -721,18 +713,17 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             if answerable is not None and row_group.id not in answerable:
                 to_read.append(row_group.id)
                 continue
-            column_stats = _min_max_nulls_from_stats(
-                row_group=row_group.metadata, leaves=leaf_by_column, raw=raw_types
+            stand_ins = _stand_ins_from_stats(
+                row_group=row_group.metadata,
+                leaves=leaf_by_column,
+                raw=raw_types,
+                schema=file_schema,
             )
-            if column_stats is None:
+            if stand_ins is None:
                 to_read.append(row_group.id)
                 continue
-            for column, stats in column_stats.items():
-                # Min and max over these three rows equal min and max over the
-                # row group's rows: its min, its max, and a null if it has nulls.
-                values[column].extend(
-                    [stats.min, stats.max, None if stats.has_nulls else stats.min]
-                )
+            for column, column_values in stand_ins.items():
+                values[column].extend(column_values)
 
         answered = None
         if values[self._min_max_columns[0]]:
